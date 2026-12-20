@@ -62,15 +62,18 @@
   <label>Speed <input id="rate" type="range" min="0.5" max="1.3" step="0.05"></label>
   <label>Voice <select id="voice"></select></label>
   <div class="row"><button id="camBtn">Rotate camera ↻</button><button id="uiBtn">Rotate screen ↻</button></div>
-  <button id="panelBtn">Panel: landscape</button>
+  <div class="row"><button id="panelBtn">Panel: landscape</button><button id="engBtn">Reader: Paddle</button></div>
   <div class="row"><button id="test">Test voice</button><button id="done">Done</button></div>
 </div>
 
 <script src="tesseract.min.js"></script>
+<script src="ort.wasm.min.js"></script>
+<script src="paddle.js"></script>
+<script src="wordsplit.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
-const S = {land: true, cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
+const S = {engine: 'paddle', land: true, cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
 try { Object.assign(S, JSON.parse(localStorage.getItem('rtm2') || '{}')); } catch {}
 if (!localStorage.getItem('rtm-voice-v2')) { S.voice = ''; try { localStorage.setItem('rtm-voice-v2', '1'); } catch {} }
 const save = () => { try { localStorage.setItem('rtm2', JSON.stringify(S)); } catch {} };
@@ -147,7 +150,35 @@ function renderRegion(ctx, r, W, H) {        // draw only region r (in %) of a W
   renderView(ctx, W, H);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
-function engine(psm) {                       // one OCR engine with its own canvas and queue
+let paddle = null;                           // one shared PaddleOCR (det + rec models), loaded once
+function getPaddle() {
+  if (!paddle) {
+    const base = new URL('./', location.href).href;
+    paddle = Promise.all([PaddleOCR.create({base, det: 'det.onnx', rec: 'rec.onnx', dict: 'ppocr_keys_v1.txt'}),
+                          WordSplit.load(base + 'words.txt.gz').catch(() => {})]).then(([o]) => (self.PT = o.threads, o));
+  }
+  return paddle;
+}
+function engine(psm) { return S.engine === 'paddle' ? paddleEngine() : tessEngine(psm); }
+function paddleEngine() {
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', {willReadFrequently: true});
+  return async r => {
+    const o = await getPaddle(), c = crop();
+    const sw0 = r.w / 100 * c.w, s = Math.max(0.6, Math.min(1.2, 1600 / sw0));
+    const W = c.w * s, H = c.h * s;
+    cv.width = Math.round(r.w / 100 * W); cv.height = Math.round(r.h / 100 * H);
+    cx.imageSmoothingQuality = 'high';
+    renderRegion(cx, r, W, H);
+    $('dot').classList.add('on');
+    const lines = await o.read(cv);
+    $('dot').classList.remove('on');
+    return lines.filter(l => l.conf > 0.6)
+      .map(l => ({text: WordSplit.fix(clean(l.text)),
+        x: r.x + l.x / cv.width * r.w, y: r.y + l.y / cv.height * r.h, w: l.w / cv.width * r.w, h: l.h / cv.height * r.h}))
+      .filter(l => /[a-z]{2,}/i.test(l.text));
+  };
+}
+function tessEngine(psm) {                   // one Tesseract engine with its own canvas and queue
   const cv = document.createElement('canvas'), cx = cv.getContext('2d', {willReadFrequently: true});
   const here = new URL('./', location.href).href;   // all OCR files load from this site, never a CDN
   const ready = Tesseract.createWorker('eng', 1, {workerPath: here + 'worker.min.js', corePath: here, langPath: here, workerBlobURL: false})
@@ -210,7 +241,7 @@ async function loop() {
         last = th; at = performance.now();
         const lines = await zoneW(z);
         zoneText = lines.map(p => p.text).join(' ');
-        $('info').textContent = `${v.videoWidth}×${v.videoHeight} · cam ${S.cam}° · screen ${uiRot}° · ${Math.round(performance.now() - at)} ms · "${zoneText || '(nothing)'}"`;
+        $('info').textContent = `${S.engine === 'paddle' ? 'paddle ×' + (self.PT || '?') : 'tesseract'} · ${v.videoWidth}×${v.videoHeight} · cam ${S.cam}° · screen ${uiRot}° · ${Math.round(performance.now() - at)} ms · "${zoneText || '(nothing)'}"`;
         render();
       }
     }
@@ -290,6 +321,8 @@ $('gear').addEventListener('pointerdown', () => lp = setTimeout(() => { setup = 
 ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('gear').addEventListener(ev, () => clearTimeout(lp)));
 SLIDERS.forEach(k => { $(k).value = S[k]; $(k).oninput = () => { S[k] = +$(k).value; save(); render(); }; });
 $('voice').onchange = () => { S.voice = $('voice').value; save(); };
+$('engBtn').textContent = 'Reader: ' + (S.engine === 'paddle' ? 'Paddle' : 'Tesseract');
+$('engBtn').onclick = () => { S.engine = S.engine === 'paddle' ? 'tesseract' : 'paddle'; save(); location.reload(); };
 $('panelBtn').onclick = () => { S.land = !S.land; save(); placePanel(); };
 $('camBtn').onclick = () => { S.cam = (S.cam + 90) % 360; save(); layout(); };
 $('uiBtn').onclick = () => { S.ui = ((S.ui < 0 ? uiRot : S.ui) + 90) % 360; save(); layout(); };
