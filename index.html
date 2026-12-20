@@ -27,9 +27,8 @@
   #dot.on{opacity:.8}
   .overlay{position:fixed;inset:0;background:rgba(0,0,0,.9);display:flex;align-items:center;justify-content:center;text-align:center;font-size:28px}
   #startBtn{font-size:40px;padding:30px 50px;border-radius:30px;border:0;background:#0a84ff;color:#fff}
-  #rotate{display:none;z-index:5}
-  @media (orientation:portrait){#rotate{display:flex}}
-  #settings{display:none;position:fixed;left:0;right:0;bottom:0;max-height:60vh;overflow:auto;background:rgba(0,0,0,.82);padding:12px 16px;gap:8px;flex-direction:column;z-index:4}
+  #app{position:fixed;left:0;top:0;width:100vw;height:100vh;transform-origin:0 0;overflow:hidden}
+  #settings{display:none;position:fixed;left:0;right:0;bottom:0;max-height:55vh;overflow:auto;background:rgba(0,0,0,.82);padding:12px 16px;gap:8px;flex-direction:column;z-index:4}
   #settings label{display:flex;gap:10px;align-items:center;justify-content:space-between;font-size:15px}
   #settings input[type=range]{flex:1}
   #settings select,#settings button{font-size:15px;padding:8px;border-radius:8px}
@@ -40,12 +39,13 @@
 </head>
 <body>
 <video id="v" playsinline muted autoplay></video>
-<div id="stage"><canvas id="view"></canvas><div id="hits"></div></div>
-<button id="all">🔊</button>
-<div id="gear">⚙︎</div>
-<div id="dot"></div>
-<div id="rotate" class="overlay">↻ Turn the phone sideways</div>
-<div id="start" class="overlay"><button id="startBtn">▶︎ Start</button></div>
+<div id="app">
+  <div id="stage"><canvas id="view"></canvas><div id="hits"></div></div>
+  <button id="all">🔊</button>
+  <div id="gear">⚙︎</div>
+  <div id="dot"></div>
+  <div id="start" class="overlay"><button id="startBtn">▶︎ Start</button></div>
+</div>
 
 <div id="settings">
   <div id="info">—</div>
@@ -60,6 +60,7 @@
   <label>Box width <input id="zw" type="range" min="10" max="100" step="0.5"></label>
   <label>Speed <input id="rate" type="range" min="0.5" max="1.3" step="0.05"></label>
   <label>Voice <select id="voice"></select></label>
+  <div class="row"><button id="camBtn">Rotate camera ↻</button><button id="uiBtn">Rotate screen ↻</button></div>
   <div class="row"><button id="test">Test voice</button><button id="done">Done</button></div>
 </div>
 
@@ -69,33 +70,54 @@ const $ = id => document.getElementById(id);
 const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
 const F = document.createElement('canvas'), fctx = F.getContext('2d');                 // straightened frame
 const oc = document.createElement('canvas'), octx = oc.getContext('2d', {willReadFrequently: true});
-const S = {zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
+const S = {cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
 try { Object.assign(S, JSON.parse(localStorage.getItem('rtm2') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('rtm2', JSON.stringify(S)); } catch {} };
 const SLIDERS = ['zoom', 'px', 'py', 'rot', 'sq', 'zx', 'zy', 'zw', 'zh', 'rate'];
 let worker, busy = Promise.resolve(), zoneText = '', lastSpoken = '', speaking = null, tapBox = null, setup = false;
 
 // ---------- view: zoom, pan, tilt ----------
+const eff = () => S.cam % 180 ? [v.videoHeight, v.videoWidth] : [v.videoWidth, v.videoHeight];   // camera size after rotation
 function crop() {
-  const vw = v.videoWidth, vh = v.videoHeight, cw = vw / S.zoom, ch = vh / S.zoom;
-  return {x: (vw - cw) * S.px / 100, y: (vh - ch) * S.py / 100, w: cw, h: ch};
+  const [ew, eh] = eff(), cw = ew / S.zoom, ch = eh / S.zoom;
+  return {x: (ew - cw) * S.px / 100, y: (eh - ch) * S.py / 100, w: cw, h: ch, ew, eh};
 }
 function renderView(ctx, W, H) {
-  const c = crop();
+  const c = crop(), k = W / c.w;
   ctx.save(); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-  ctx.translate(W / 2, H / 2); ctx.rotate(S.rot * Math.PI / 180); ctx.scale(1, S.sq);
-  ctx.drawImage(v, c.x, c.y, c.w, c.h, -W / 2, -H / 2, W, H);
+  ctx.translate(W / 2, H / 2); ctx.rotate(S.rot * Math.PI / 180); ctx.scale(k, k * S.sq);
+  ctx.translate(c.ew / 2 - (c.x + c.w / 2), c.eh / 2 - (c.y + c.h / 2));
+  ctx.rotate(S.cam * Math.PI / 180);
+  ctx.drawImage(v, -v.videoWidth / 2, -v.videoHeight / 2);
   ctx.restore();
 }
-function fit() {
+// screen rotation: lay the app out sideways ourselves, whatever iOS does
+let uiRot = 0, box = {l: 0, t: 0, w: 1, h: 1};
+function layout() {
+  const portrait = innerHeight > innerWidth;
+  uiRot = S.ui >= 0 ? S.ui : (portrait ? 90 : 0);
+  const app = $('app'), side = uiRot % 180 !== 0, AW = side ? innerHeight : innerWidth, AH = side ? innerWidth : innerHeight;
+  app.style.width = AW + 'px'; app.style.height = AH + 'px';
+  app.style.transform = uiRot === 90 ? `translateX(${innerWidth}px) rotate(90deg)`
+    : uiRot === 270 ? `translateY(${innerHeight}px) rotate(-90deg)`
+    : uiRot === 180 ? `translate(${innerWidth}px,${innerHeight}px) rotate(180deg)` : 'none';
   if (!v.videoWidth) return;
-  const a = v.videoWidth / v.videoHeight, dpr = Math.min(devicePixelRatio, 2);
-  let w = innerWidth, h = w / a;
-  if (h > innerHeight) { h = innerHeight; w = h * a; }
+  const [ew, eh] = eff(), a = ew / eh, dpr = Math.min(devicePixelRatio, 2);
+  let w = AW, h = w / a;
+  if (h > AH) { h = AH; w = h * a; }
   stage.style.width = w + 'px'; stage.style.height = h + 'px';
   view.width = Math.round(w * dpr); view.height = Math.round(h * dpr);
+  box = {l: (AW - w) / 2, t: (AH - h) / 2, w, h};
 }
-addEventListener('resize', fit); v.addEventListener('loadedmetadata', fit);
+const fit = layout;
+function toStage(X, Y) {                     // screen point -> % of the camera view
+  let ax = X, ay = Y;
+  if (uiRot === 90) { ax = Y; ay = innerWidth - X; }
+  else if (uiRot === 270) { ax = innerHeight - Y; ay = X; }
+  else if (uiRot === 180) { ax = innerWidth - X; ay = innerHeight - Y; }
+  return [(ax - box.l) / box.w * 100, (ay - box.t) / box.h * 100];
+}
+addEventListener('resize', layout); addEventListener('orientationchange', () => setTimeout(layout, 300)); v.addEventListener('loadedmetadata', layout); layout();
 (function draw() { if (v.videoWidth) renderView(vctx, view.width, view.height); requestAnimationFrame(draw); })();
 
 // ---------- OCR of a region (in % of the view) ----------
@@ -151,7 +173,7 @@ async function loop() {
       const t0 = performance.now();
       const paras = await ocr(zone());
       zoneText = paras.map(p => p.text).join(' ');
-      $('info').textContent = `${v.videoWidth}×${v.videoHeight} · ${Math.round(performance.now() - t0)} ms · "${zoneText || '(nothing)'}"`;
+      $('info').textContent = `${v.videoWidth}×${v.videoHeight} · cam ${S.cam}° · screen ${uiRot}° · ${Math.round(performance.now() - t0)} ms · "${zoneText || '(nothing)'}"`;
       render();
     }
     await new Promise(r => setTimeout(r, 200));
@@ -197,8 +219,7 @@ async function readZone() {
 }
 hits.addEventListener('pointerdown', async e => {
   if (setup) return;
-  const r = hits.getBoundingClientRect();
-  const px = (e.clientX - r.left) / r.width * 100, py = (e.clientY - r.top) / r.height * 100, z = zone();
+  const [px, py] = toStage(e.clientX, e.clientY), z = zone();
   if (px > z.x - 4 && px < z.x + z.w + 4 && py > z.y - 6 && py < z.y + z.h + 6) return readZone();
   // anywhere else: read the text nearest the tap
   const box = {w: 46, h: 16}; box.x = Math.max(0, Math.min(100 - box.w, px - box.w / 2)); box.y = Math.max(0, Math.min(100 - box.h, py - box.h / 2));
@@ -216,6 +237,8 @@ $('gear').addEventListener('pointerdown', () => lp = setTimeout(() => { setup = 
 ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('gear').addEventListener(ev, () => clearTimeout(lp)));
 SLIDERS.forEach(k => { $(k).value = S[k]; $(k).oninput = () => { S[k] = +$(k).value; save(); render(); }; });
 $('voice').onchange = () => { S.voice = $('voice').value; save(); };
+$('camBtn').onclick = () => { S.cam = (S.cam + 90) % 360; save(); layout(); };
+$('uiBtn').onclick = () => { S.ui = ((S.ui < 0 ? uiRot : S.ui) + 90) % 360; save(); layout(); };
 $('test').onclick = () => say('Hi! Tap the yellow box and I will read it to you.', 'test');
 $('done').onclick = () => { setup = false; $('settings').style.display = 'none'; save(); render(); };
 
