@@ -28,7 +28,8 @@
   .overlay{position:fixed;inset:0;background:rgba(0,0,0,.9);display:flex;align-items:center;justify-content:center;text-align:center;font-size:28px}
   #startBtn{font-size:40px;padding:30px 50px;border-radius:30px;border:0;background:#0a84ff;color:#fff}
   #app{position:fixed;left:0;top:0;width:100vw;height:100vh;transform-origin:0 0;overflow:hidden}
-  #settings{display:none;position:fixed;left:0;right:0;bottom:0;max-height:55vh;overflow:auto;background:rgba(0,0,0,.82);padding:12px 16px;gap:8px;flex-direction:column;z-index:4}
+  #settings.side{left:auto;top:0;right:0;bottom:0;width:46%;max-height:none}
+  #settings{display:none;position:fixed;left:0;right:0;bottom:0;max-height:55%;overflow:auto;background:rgba(0,0,0,.82);padding:12px 16px;gap:8px;flex-direction:column;z-index:4}
   #settings label{display:flex;gap:10px;align-items:center;justify-content:space-between;font-size:15px}
   #settings input[type=range]{flex:1}
   #settings select,#settings button{font-size:15px;padding:8px;border-radius:8px}
@@ -61,6 +62,7 @@
   <label>Speed <input id="rate" type="range" min="0.5" max="1.3" step="0.05"></label>
   <label>Voice <select id="voice"></select></label>
   <div class="row"><button id="camBtn">Rotate camera ↻</button><button id="uiBtn">Rotate screen ↻</button></div>
+  <button id="panelBtn">Panel: landscape</button>
   <div class="row"><button id="test">Test voice</button><button id="done">Done</button></div>
 </div>
 
@@ -70,7 +72,7 @@ const $ = id => document.getElementById(id);
 const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
 const F = document.createElement('canvas'), fctx = F.getContext('2d');                 // straightened frame
 const oc = document.createElement('canvas'), octx = oc.getContext('2d', {willReadFrequently: true});
-const S = {cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
+const S = {land: true, cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
 try { Object.assign(S, JSON.parse(localStorage.getItem('rtm2') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('rtm2', JSON.stringify(S)); } catch {} };
 const SLIDERS = ['zoom', 'px', 'py', 'rot', 'sq', 'zx', 'zy', 'zw', 'zh', 'rate'];
@@ -93,6 +95,11 @@ function renderView(ctx, W, H) {
 }
 // screen rotation: lay the app out sideways ourselves, whatever iOS does
 let uiRot = 0, box = {l: 0, t: 0, w: 1, h: 1};
+function placePanel() {
+  const st = $('settings'); (S.land ? $('app') : document.body).appendChild(st);
+  st.classList.toggle('side', S.land);
+  $('panelBtn').textContent = 'Panel: ' + (S.land ? 'landscape' : 'upright');
+}
 function layout() {
   const portrait = innerHeight > innerWidth;
   uiRot = S.ui >= 0 ? S.ui : (portrait ? 90 : 0);
@@ -117,7 +124,7 @@ function toStage(X, Y) {                     // screen point -> % of the camera 
   else if (uiRot === 180) { ax = innerWidth - X; ay = innerHeight - Y; }
   return [(ax - box.l) / box.w * 100, (ay - box.t) / box.h * 100];
 }
-addEventListener('resize', layout); addEventListener('orientationchange', () => setTimeout(layout, 300)); v.addEventListener('loadedmetadata', layout); layout();
+addEventListener('resize', layout); addEventListener('orientationchange', () => setTimeout(layout, 300)); v.addEventListener('loadedmetadata', layout); layout(); placePanel();
 (function draw() { if (v.videoWidth) renderView(vctx, view.width, view.height); requestAnimationFrame(draw); })();
 
 // ---------- OCR of a region (in % of the view) ----------
@@ -237,6 +244,7 @@ $('gear').addEventListener('pointerdown', () => lp = setTimeout(() => { setup = 
 ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('gear').addEventListener(ev, () => clearTimeout(lp)));
 SLIDERS.forEach(k => { $(k).value = S[k]; $(k).oninput = () => { S[k] = +$(k).value; save(); render(); }; });
 $('voice').onchange = () => { S.voice = $('voice').value; save(); };
+$('panelBtn').onclick = () => { S.land = !S.land; save(); placePanel(); };
 $('camBtn').onclick = () => { S.cam = (S.cam + 90) % 360; save(); layout(); };
 $('uiBtn').onclick = () => { S.ui = ((S.ui < 0 ? uiRot : S.ui) + 90) % 360; save(); layout(); };
 $('test').onclick = () => say('Hi! Tap the yellow box and I will read it to you.', 'test');
