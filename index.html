@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Read To Me</title>
+<style>
+  *{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,system-ui,sans-serif;color:#fff;touch-action:manipulation}
+  #v{position:absolute;width:1px;height:1px;opacity:0}
+  #stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+  #view{width:100%;height:100%;display:block}
+  #hits{position:absolute;inset:0}
+  .box{position:absolute;border:4px solid #ffd60a;border-radius:14px;background:rgba(255,214,10,.15);box-shadow:0 0 14px #ffd60a;pointer-events:none}
+  .box.on{background:rgba(48,209,88,.4);border-color:#30d158;box-shadow:0 0 24px #30d158}
+  #all{position:fixed;right:16px;bottom:16px;width:96px;height:96px;border-radius:50%;border:0;font-size:46px;background:#0a84ff;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+  #gear{position:fixed;left:8px;top:8px;font-size:22px;opacity:.3;padding:10px}
+  #dot{position:fixed;right:12px;top:12px;width:10px;height:10px;border-radius:50%;background:#30d158;opacity:0}
+  #dot.on{opacity:.8}
+  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.9);display:flex;align-items:center;justify-content:center}
+  #startBtn{font-size:40px;padding:30px 50px;border-radius:30px;border:0;background:#0a84ff;color:#fff}
+  #settings{display:none;flex-direction:column;gap:14px;padding:24px;overflow:auto;justify-content:flex-start;align-items:stretch}
+  #settings label{display:flex;gap:12px;align-items:center;justify-content:space-between;font-size:17px}
+  #settings input[type=range]{flex:1}
+  #settings select,#settings button{font-size:17px;padding:10px;border-radius:10px}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div id="stage"><canvas id="view"></canvas><div id="hits"></div></div>
+<button id="all">🔊</button>
+<div id="gear">⚙︎</div>
+<div id="dot"></div>
+
+<div id="start" class="overlay"><button id="startBtn">▶︎ Start</button></div>
+
+<div id="settings" class="overlay">
+  <b>Parent settings</b>
+  <label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.1"></label>
+  <label>Pan ↔ <input id="px" type="range" min="0" max="100"></label>
+  <label>Pan ↕ <input id="py" type="range" min="0" max="100"></label>
+  <label>Speed <input id="rate" type="range" min="0.5" max="1.3" step="0.05"></label>
+  <label>Voice <select id="voice"></select></label>
+  <button id="test">Test voice</button>
+  <button id="done">Done</button>
+</div>
+
+<script src="tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
+const oc = document.createElement('canvas'), octx = oc.getContext('2d', {willReadFrequently: true});
+const S = {zoom: 1.5, px: 50, py: 50, rate: 0.9, voice: ''};
+try { Object.assign(S, JSON.parse(localStorage.getItem('rtm') || '{}')); } catch {}
+const save = () => { try { localStorage.setItem('rtm', JSON.stringify(S)); } catch {} };
+const PAD = 1.5;                 // % padding so boxes are easy to hit
+let worker, boxes = [], speaking = '';
+
+// --- camera view (digital zoom + pan) ---
+function crop() {
+  const vw = v.videoWidth, vh = v.videoHeight, cw = vw / S.zoom, ch = vh / S.zoom;
+  return {x: (vw - cw) * S.px / 100, y: (vh - ch) * S.py / 100, w: cw, h: ch};
+}
+function fit() {
+  if (!v.videoWidth) return;
+  const a = v.videoWidth / v.videoHeight, dpr = Math.min(devicePixelRatio, 2);
+  let w = innerWidth, h = w / a;
+  if (h > innerHeight) { h = innerHeight; w = h * a; }
+  stage.style.width = w + 'px'; stage.style.height = h + 'px';
+  view.width = Math.round(w * dpr); view.height = Math.round(h * dpr);
+}
+addEventListener('resize', fit); v.addEventListener('loadedmetadata', fit);
+function draw() {
+  if (v.videoWidth) { const c = crop(); vctx.drawImage(v, c.x, c.y, c.w, c.h, 0, 0, view.width, view.height); }
+  requestAnimationFrame(draw);
+}
+
+// --- OCR loop: find text blocks ---
+const clean = t => t.replace(/\n/g, ' ').replace(/[^A-Za-z0-9'’!?.,é\- ]/g, '').replace(/\s+/g, ' ').trim();
+async function scan() {
+  while (true) {
+    if (v.videoWidth && $('settings').style.display !== 'flex') {
+      const c = crop(), s = Math.min(1, 1600 / c.w);
+      oc.width = Math.round(c.w * s); oc.height = Math.round(c.h * s);
+      octx.drawImage(v, c.x, c.y, c.w, c.h, 0, 0, oc.width, oc.height);
+      const img = octx.getImageData(0, 0, oc.width, oc.height), d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (.299*d[i] + .587*d[i+1] + .114*d[i+2] - 128) * 1.5 + 128;
+        d[i] = d[i+1] = d[i+2] = g;
+      }
+      octx.putImageData(img, 0, 0);
+      $('dot').classList.add('on');
+      const {data} = await worker.recognize(oc);
+      $('dot').classList.remove('on');
+      boxes = (data.paragraphs || [])
+        .map(p => ({text: clean(p.text), conf: p.confidence, b: p.bbox}))
+        .filter(p => p.conf > 50 && /[a-z]{2,}/i.test(p.text))
+        .map(p => ({text: p.text,
+          x: p.b.x0 / oc.width * 100, y: p.b.y0 / oc.height * 100,
+          w: (p.b.x1 - p.b.x0) / oc.width * 100, h: (p.b.y1 - p.b.y0) / oc.height * 100}));
+      render();
+    }
+    await new Promise(r => setTimeout(r, 300));
+  }
+}
+
+function sim(a, b) {
+  const A = new Set(a.toLowerCase().split(' ')), B = new Set(b.toLowerCase().split(' '));
+  let i = 0; A.forEach(x => B.has(x) && i++);
+  return i / Math.max(1, A.size + B.size - i);
+}
+function render() {
+  hits.innerHTML = boxes.map(b =>
+    `<div class="box${speaking && sim(b.text, speaking) > .6 ? ' on' : ''}" style="left:${b.x-PAD}%;top:${b.y-PAD}%;width:${b.w+2*PAD}%;height:${b.h+2*PAD}%"></div>`
+  ).join('');
+}
+
+// --- speech ---
+function say(t) {
+  speaking = t; render(); speechSynthesis.cancel();
+  setTimeout(() => {
+    const u = new SpeechSynthesisUtterance(t);
+    u.rate = S.rate;
+    const vo = speechSynthesis.getVoices().find(x => x.voiceURI === S.voice);
+    if (vo) u.voice = vo;
+    u.onend = () => { if (speaking === t) { speaking = ''; render(); } };
+    speechSynthesis.speak(u);
+  }, 60);
+}
+function loadVoices() {
+  const rank = x => /premium/i.test(x.name + x.voiceURI) ? 0 : /enhanced/i.test(x.name + x.voiceURI) ? 1 : 2;
+  const vs = speechSynthesis.getVoices().filter(x => x.lang.startsWith('en')).sort((a, b) => rank(a) - rank(b));
+  if (!S.voice && vs[0]) S.voice = vs[0].voiceURI;
+  $('voice').innerHTML = vs.map(x => `<option value="${x.voiceURI}"${x.voiceURI === S.voice ? ' selected' : ''}>${x.name}</option>`).join('');
+}
+speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
+
+// --- kid controls: tap nearest box, or read everything ---
+hits.addEventListener('pointerdown', e => {
+  const r = hits.getBoundingClientRect();
+  const px = (e.clientX - r.left) / r.width * 100, py = (e.clientY - r.top) / r.height * 100;
+  let best = null, bd = 1e9;
+  for (const b of boxes) {
+    const dx = Math.max(b.x - px, 0, px - (b.x + b.w)), dy = Math.max(b.y - py, 0, py - (b.y + b.h));
+    const dist = Math.hypot(dx, dy);
+    if (dist < bd) { bd = dist; best = b; }
+  }
+  if (best && bd < 6) say(best.text);
+});
+$('all').onclick = () => {
+  const t = [...boxes].sort((a, b) => a.y - b.y || a.x - b.x).map(b => b.text).join('. ');
+  if (t) say(t);
+};
+
+// --- parent settings: long-press gear 1.5s ---
+let lp;
+$('gear').addEventListener('pointerdown', () => lp = setTimeout(() => $('settings').style.display = 'flex', 1500));
+['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => $('gear').addEventListener(ev, () => clearTimeout(lp)));
+['zoom', 'px', 'py', 'rate'].forEach(k => { $(k).value = S[k]; $(k).oninput = () => { S[k] = +$(k).value; save(); }; });
+$('voice').onchange = () => { S.voice = $('voice').value; save(); };
+$('test').onclick = () => say('Hi! Tap a box and I will read it to you.');
+$('done').onclick = () => { $('settings').style.display = 'none'; save(); };
+
+// --- start (tap needed to unlock camera + speech on iOS) ---
+async function wake() { try { await navigator.wakeLock?.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && wake());
+$('startBtn').onclick = async () => {
+  say("Let's read!");
+  try {
+    v.srcObject = await navigator.mediaDevices.getUserMedia({audio: false,
+      video: {facingMode: 'environment', width: {ideal: 3840}, height: {ideal: 2160}}});
+    await v.play();
+  } catch (e) { $('startBtn').textContent = 'Camera: ' + e.name; return; }
+  $('start').remove(); fit(); draw(); wake();
+  const here = new URL('./', location.href).href;   // all OCR files load from this site, never a CDN
+  worker = await Tesseract.createWorker('eng', 1, {
+    workerPath: here + 'worker.min.js', corePath: here, langPath: here, workerBlobURL: false
+  });
+  scan();
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>

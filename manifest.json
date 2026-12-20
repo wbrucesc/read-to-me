@@ -1,0 +1,10 @@
+{
+  "name": "Read To Me",
+  "short_name": "Read To Me",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }]
+}
