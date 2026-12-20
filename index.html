@@ -72,6 +72,7 @@ const $ = id => document.getElementById(id);
 const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
 const S = {land: true, cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
 try { Object.assign(S, JSON.parse(localStorage.getItem('rtm2') || '{}')); } catch {}
+if (!localStorage.getItem('rtm-voice-v2')) { S.voice = ''; try { localStorage.setItem('rtm-voice-v2', '1'); } catch {} }
 const save = () => { try { localStorage.setItem('rtm2', JSON.stringify(S)); } catch {} };
 const SLIDERS = ['zoom', 'px', 'py', 'rot', 'sq', 'zx', 'zy', 'zw', 'zh', 'rate'];
 let zoneW, tapW, zoneText = '', lastSpoken = '', speaking = null, tapBox = null, setup = false;
@@ -235,7 +236,7 @@ function say(t, who) {                       // must call speak() synchronously 
   const make = useVoice => {
     const u = new SpeechSynthesisUtterance(t);
     u.rate = S.rate; u.lang = 'en-US';
-    const vo = useVoice && speechSynthesis.getVoices().find(x => x.voiceURI === S.voice);
+    const vo = useVoice && pickVoice();
     if (vo) u.voice = vo;
     u.onstart = () => { u.started = true; };
     u.onend = u.onerror = () => { if (cur === u && speaking === who) { speaking = null; if (who === 'tap') tapBox = null; render(); } };
@@ -246,11 +247,20 @@ function say(t, who) {                       // must call speak() synchronously 
     if (cur === u && !u.started) { speechSynthesis.cancel(); const u2 = make(false); cur = u2; speechSynthesis.speak(u2); }
   }, 1500);
 }
+// auto-pick a natural English voice; never the novelty ones (Bubbles, Zarvox, Bad News...)
+const NOVELTY = /albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|junior|kathy|fred|ralph|grandma|grandpa|rocko|eddy|flo\b|reed|sandy|shelley/i;
+const NICE = /samantha|ava|zoe|allison|susan|nicky|evan|nathan|joelle|noelle|karen|moira|tessa|daniel|serena|siri/i;
+function rankVoice(x) {
+  const id = x.name + ' ' + x.voiceURI;
+  const r = NOVELTY.test(x.name) ? 9 : /premium/i.test(id) ? 0 : /enhanced/i.test(id) ? 1 : NICE.test(x.name) ? 2 : x.default ? 3 : 4;
+  return r + (x.lang.replace('_', '-') === 'en-US' ? 0 : 0.5);
+}
+const englishVoices = () => speechSynthesis.getVoices().filter(x => /^en/i.test(x.lang)).sort((a, b) => rankVoice(a) - rankVoice(b));
+const pickVoice = () => S.voice ? speechSynthesis.getVoices().find(x => x.voiceURI === S.voice) : englishVoices()[0];
 function loadVoices() {
-  const rank = x => /premium/i.test(x.name + x.voiceURI) ? 0 : /enhanced/i.test(x.name + x.voiceURI) ? 1 : 2;
-  const vs = speechSynthesis.getVoices().filter(x => x.lang.startsWith('en')).sort((a, b) => rank(a) - rank(b));
-  if (!S.voice && vs[0]) S.voice = vs[0].voiceURI;
-  $('voice').innerHTML = vs.map(x => `<option value="${x.voiceURI}"${x.voiceURI === S.voice ? ' selected' : ''}>${x.name}</option>`).join('');
+  const vs = englishVoices();
+  $('voice').innerHTML = `<option value="">Auto: ${vs[0] ? vs[0].name : 'default'}</option>` +
+    vs.map(x => `<option value="${x.voiceURI}"${x.voiceURI === S.voice ? ' selected' : ''}>${x.name} (${x.lang})</option>`).join('');
 }
 speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
 
