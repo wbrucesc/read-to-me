@@ -1,5 +1,5 @@
 // Offline cache: everything the app needs is stored on the phone after the first visit.
-const CACHE = 'read-to-me-v1';   // bump this when you change any file
+const CACHE = 'read-to-me-v2';   // bump this when you change any file
 const FILES = [
   './', './index.html', './manifest.json', './icon.png',
   './tesseract.min.js', './worker.min.js',
