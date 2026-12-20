@@ -228,17 +228,23 @@ function render() {
 }
 
 // ---------- speech ----------
-function say(t, who) {
-  speaking = who; lastSpoken = who === 'zone' ? t : lastSpoken; render();
-  speechSynthesis.cancel();
-  setTimeout(() => {
+let cur = null;
+function say(t, who) {                       // must call speak() synchronously inside a tap the first time (iOS)
+  speaking = who; if (who === 'zone') lastSpoken = t; render();
+  if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
+  const make = useVoice => {
     const u = new SpeechSynthesisUtterance(t);
-    u.rate = S.rate;
-    const vo = speechSynthesis.getVoices().find(x => x.voiceURI === S.voice);
+    u.rate = S.rate; u.lang = 'en-US';
+    const vo = useVoice && speechSynthesis.getVoices().find(x => x.voiceURI === S.voice);
     if (vo) u.voice = vo;
-    u.onend = () => { if (speaking === who) { speaking = null; if (who === 'tap') tapBox = null; render(); } };
-    speechSynthesis.speak(u);
-  }, 60);
+    u.onstart = () => { u.started = true; };
+    u.onend = u.onerror = () => { if (cur === u && speaking === who) { speaking = null; if (who === 'tap') tapBox = null; render(); } };
+    return u;
+  };
+  const u = make(true); cur = u; speechSynthesis.speak(u);
+  setTimeout(() => {                         // chosen voice silent? fall back to the default voice
+    if (cur === u && !u.started) { speechSynthesis.cancel(); const u2 = make(false); cur = u2; speechSynthesis.speak(u2); }
+  }, 1500);
 }
 function loadVoices() {
   const rank = x => /premium/i.test(x.name + x.voiceURI) ? 0 : /enhanced/i.test(x.name + x.voiceURI) ? 1 : 2;
@@ -254,7 +260,7 @@ async function readZone() {
   if (!t) t = (await zoneW(zone())).map(p => p.text).join(' ');
   if (t) say(t, 'zone');
 }
-hits.addEventListener('pointerdown', async e => {
+hits.addEventListener('click', async e => {     // click (not pointerdown) counts as a tap for iOS audio
   if (setup) return;
   const [px, py] = toStage(e.clientX, e.clientY), z = zone();
   if (px > z.x - 4 && px < z.x + z.w + 4 && py > z.y - 6 && py < z.y + z.h + 6) return readZone();
