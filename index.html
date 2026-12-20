@@ -70,13 +70,11 @@
 <script>
 const $ = id => document.getElementById(id);
 const v = $('v'), view = $('view'), vctx = view.getContext('2d'), hits = $('hits'), stage = $('stage');
-const F = document.createElement('canvas'), fctx = F.getContext('2d');                 // straightened frame
-const oc = document.createElement('canvas'), octx = oc.getContext('2d', {willReadFrequently: true});
 const S = {land: true, cam: 0, ui: -1, zoom: 1, px: 50, py: 50, rot: 0, sq: 1, zx: 6, zy: 72, zw: 88, zh: 16, rate: 0.9, voice: ''};
 try { Object.assign(S, JSON.parse(localStorage.getItem('rtm2') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('rtm2', JSON.stringify(S)); } catch {} };
 const SLIDERS = ['zoom', 'px', 'py', 'rot', 'sq', 'zx', 'zy', 'zw', 'zh', 'rate'];
-let worker, busy = Promise.resolve(), zoneText = '', lastSpoken = '', speaking = null, tapBox = null, setup = false;
+let zoneW, tapW, zoneText = '', lastSpoken = '', speaking = null, tapBox = null, setup = false;
 
 // ---------- view: zoom, pan, tilt ----------
 const eff = () => S.cam % 180 ? [v.videoHeight, v.videoWidth] : [v.videoWidth, v.videoHeight];   // camera size after rotation
@@ -109,7 +107,7 @@ function layout() {
     : uiRot === 270 ? `translateY(${innerHeight}px) rotate(-90deg)`
     : uiRot === 180 ? `translate(${innerWidth}px,${innerHeight}px) rotate(180deg)` : 'none';
   if (!v.videoWidth) return;
-  const [ew, eh] = eff(), a = ew / eh, dpr = Math.min(devicePixelRatio, 2);
+  const [ew, eh] = eff(), a = ew / eh, dpr = Math.min(devicePixelRatio, 1.5);
   let w = AW, h = w / a;
   if (h > AH) { h = AH; w = h * a; }
   stage.style.width = w + 'px'; stage.style.height = h + 'px';
@@ -125,7 +123,11 @@ function toStage(X, Y) {                     // screen point -> % of the camera 
   return [(ax - box.l) / box.w * 100, (ay - box.t) / box.h * 100];
 }
 addEventListener('resize', layout); addEventListener('orientationchange', () => setTimeout(layout, 300)); v.addEventListener('loadedmetadata', layout); layout(); placePanel();
-(function draw() { if (v.videoWidth) renderView(vctx, view.width, view.height); requestAnimationFrame(draw); })();
+// redraw only when the camera has a new frame (not 60-120×/s), so OCR gets the CPU
+(function draw() {
+  if (v.videoWidth) renderView(vctx, view.width, view.height);
+  if (v.requestVideoFrameCallback && v.srcObject) v.requestVideoFrameCallback(draw); else setTimeout(draw, 33);
+})();
 
 // ---------- OCR of a region (in % of the view) ----------
 const clean = t => t.replace(/[^A-Za-z0-9'’!?.,é\- ]/g, '').replace(/\s+/g, ' ').trim();
@@ -139,32 +141,56 @@ function stretch(ctx, w, h) {             // auto-levels: grey text on pale bubb
   for (let i = 0, j = 0; j < n; i += 4, j++) d[i] = d[i+1] = d[i+2] = (g[j] - lo) * k;
   ctx.putImageData(img, 0, 0);
 }
-function ocr(r) {                         // r = {x,y,w,h} in % ; queued so taps and the loop never collide
-  const job = busy.then(async () => {
-    const c = crop(), fw = Math.round(Math.min(c.w, 2560)), fh = Math.round(fw * c.h / c.w);
-    if (F.width !== fw || F.height !== fh) { F.width = fw; F.height = fh; }
-    renderView(fctx, fw, fh);
-    const sx = r.x / 100 * fw, sy = r.y / 100 * fh, sw = r.w / 100 * fw, sh = r.h / 100 * fh;
-    const s = Math.max(1, Math.min(2.5, 1800 / sw));   // upscale small text
-    oc.width = Math.round(sw * s); oc.height = Math.round(sh * s);
-    octx.imageSmoothingQuality = 'high';
-    octx.drawImage(F, sx, sy, sw, sh, 0, 0, oc.width, oc.height);
-    stretch(octx, oc.width, oc.height);
-    $('dot').classList.add('on');
-    const {data} = await worker.recognize(oc);
-    $('dot').classList.remove('on');
-    // keep lines that look like words; drop background noise
-    const paras = (data.lines || []).map(l => {
-      const ws = (l.words || []).filter(w => w.confidence > 25 && /[a-z]/i.test(w.text));
-      const good = ws.filter(w => /^[^a-z]*[a-z'’é]{2,}[^a-z]*$/i.test(w.text)).length;
-      return {text: clean(ws.map(w => w.text).join(' ')), ok: l.confidence > 35 && ws.length && good / ws.length >= 0.6,
-        x: r.x + l.bbox.x0 / oc.width * r.w, y: r.y + l.bbox.y0 / oc.height * r.h,
-        w: (l.bbox.x1 - l.bbox.x0) / oc.width * r.w, h: (l.bbox.y1 - l.bbox.y0) / oc.height * r.h};
-    }).filter(l => l.ok && /[a-z]{2,}/i.test(l.text));
-    return paras;
-  });
-  busy = job.catch(() => {});
-  return job;
+function renderRegion(ctx, r, W, H) {        // draw only region r (in %) of a W×H view
+  ctx.setTransform(1, 0, 0, 1, -r.x / 100 * W, -r.y / 100 * H);
+  renderView(ctx, W, H);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+function engine(psm) {                       // one OCR engine with its own canvas and queue
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', {willReadFrequently: true});
+  const here = new URL('./', location.href).href;   // all OCR files load from this site, never a CDN
+  const ready = Tesseract.createWorker('eng', 1, {workerPath: here + 'worker.min.js', corePath: here, langPath: here, workerBlobURL: false})
+    .then(async w => { if (psm) await w.setParameters({tessedit_pageseg_mode: psm}); return w; });
+  let q = Promise.resolve();
+  return r => {
+    const job = q.then(async () => {
+      const w = await ready, c = crop();
+      const sw0 = r.w / 100 * c.w, s = Math.max(0.6, Math.min(2, 1600 / sw0));   // aim for ~1600px wide
+      const W = c.w * s, H = c.h * s;
+      cv.width = Math.round(r.w / 100 * W); cv.height = Math.round(r.h / 100 * H);
+      cx.imageSmoothingQuality = 'high';
+      renderRegion(cx, r, W, H);
+      stretch(cx, cv.width, cv.height);
+      $('dot').classList.add('on');
+      const {data} = await w.recognize(cv, {}, {text: true, blocks: true, hocr: false, tsv: false});
+      $('dot').classList.remove('on');
+      // keep lines that look like words; drop background noise
+      return (data.lines || []).map(l => {
+        const ws = (l.words || []).filter(w => w.confidence > 25 && /[a-z]/i.test(w.text));
+        const good = ws.filter(w => /^[^a-z]*[a-z'’é]{2,}[^a-z]*$/i.test(w.text)).length;
+        return {text: clean(ws.map(w => w.text).join(' ')), ok: l.confidence > 35 && ws.length && good / ws.length >= 0.6,
+          x: r.x + l.bbox.x0 / cv.width * r.w, y: r.y + l.bbox.y0 / cv.height * r.h,
+          w: (l.bbox.x1 - l.bbox.x0) / cv.width * r.w, h: (l.bbox.y1 - l.bbox.y0) / cv.height * r.h};
+      }).filter(l => l.ok && /[a-z]{2,}/i.test(l.text));
+    });
+    q = job.catch(() => {});
+    return job;
+  };
+}
+// cheap change check: tiny greyscale thumbnail of the box
+const T = document.createElement('canvas'), tctx = T.getContext('2d', {willReadFrequently: true});
+function thumb(r) {
+  const c = crop(), W = 320, H = W * c.h / c.w;
+  T.width = Math.max(8, Math.round(r.w / 100 * W)); T.height = Math.max(4, Math.round(r.h / 100 * H));
+  renderRegion(tctx, r, W, H);
+  const d = tctx.getImageData(0, 0, T.width, T.height).data, g = new Uint8Array(d.length / 4);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = (d[i] + d[i+1] + d[i+2]) / 3;
+  return g;
+}
+function changed(a, b) {
+  if (!b || a.length !== b.length) return true;
+  let t = 0; for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]);
+  return t / a.length > 3;
 }
 
 // ---------- dialogue box loop ----------
@@ -175,15 +201,19 @@ function sim(a, b) {
   return i / Math.max(1, A.size + B.size - i);
 }
 async function loop() {
+  let last = null, at = 0;
   while (true) {
     if (v.videoWidth) {
-      const t0 = performance.now();
-      const paras = await ocr(zone());
-      zoneText = paras.map(p => p.text).join(' ');
-      $('info').textContent = `${v.videoWidth}×${v.videoHeight} · cam ${S.cam}° · screen ${uiRot}° · ${Math.round(performance.now() - t0)} ms · "${zoneText || '(nothing)'}"`;
-      render();
+      const z = zone(), th = thumb(z);
+      if (changed(th, last) || performance.now() - at > 3000) {
+        last = th; at = performance.now();
+        const lines = await zoneW(z);
+        zoneText = lines.map(p => p.text).join(' ');
+        $('info').textContent = `${v.videoWidth}×${v.videoHeight} · cam ${S.cam}° · screen ${uiRot}° · ${Math.round(performance.now() - at)} ms · "${zoneText || '(nothing)'}"`;
+        render();
+      }
     }
-    await new Promise(r => setTimeout(r, 200));
+    await new Promise(r => setTimeout(r, 60));
   }
 }
 
@@ -221,7 +251,7 @@ speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
 // ---------- kid controls ----------
 async function readZone() {
   let t = zoneText;
-  if (!t) t = (await ocr(zone())).map(p => p.text).join(' ');
+  if (!t) t = (await zoneW(zone())).map(p => p.text).join(' ');
   if (t) say(t, 'zone');
 }
 hits.addEventListener('pointerdown', async e => {
@@ -231,7 +261,7 @@ hits.addEventListener('pointerdown', async e => {
   // anywhere else: read the text nearest the tap
   const box = {w: 46, h: 16}; box.x = Math.max(0, Math.min(100 - box.w, px - box.w / 2)); box.y = Math.max(0, Math.min(100 - box.h, py - box.h / 2));
   tapBox = box; speaking = null; render();
-  const paras = await ocr(box);
+  const paras = await tapW(box);
   if (!paras.length) { tapBox = null; render(); return; }
   const best = paras.reduce((a, b) => Math.hypot(a.x + a.w/2 - px, a.y + a.h/2 - py) < Math.hypot(b.x + b.w/2 - px, b.y + b.h/2 - py) ? a : b);
   tapBox = best; say(best.text, 'tap');
@@ -257,14 +287,12 @@ $('startBtn').onclick = async () => {
   say("Let's read!", 'test');
   try {
     v.srcObject = await navigator.mediaDevices.getUserMedia({audio: false,
-      video: {facingMode: 'environment', width: {ideal: 3840}, height: {ideal: 2160}}});
+      video: {facingMode: 'environment', width: {ideal: 1920}, height: {ideal: 1080}}});
     await v.play();
   } catch (e) { $('startBtn').textContent = 'Camera: ' + e.name; return; }
   $('start').remove(); fit(); wake(); render();
-  const here = new URL('./', location.href).href;   // all OCR files load from this site, never a CDN
-  worker = await Tesseract.createWorker('eng', 1, {
-    workerPath: here + 'worker.min.js', corePath: here, langPath: here, workerBlobURL: false
-  });
+  zoneW = engine('6');   // dialogue box: one block of text
+  tapW = engine(null);   // taps: find text anywhere in the patch
   loop();
 };
 
